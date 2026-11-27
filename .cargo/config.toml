@@ -1,0 +1,11 @@
+# 交叉编译配置（Windows 目标）
+#
+# linker 指向项目内置的包装脚本，它会把 Win7 兼容层目标文件排到
+# 链接命令行最前面，使本地实现优先于系统导入库被解析，
+# 从而让 exe 不依赖 Win8+/Win10+ 才有的 API。
+
+[target.x86_64-pc-windows-gnu]
+linker = "./linker-wrapper.sh"
+
+[target.i686-pc-windows-gnu]
+linker = "./linker-wrapper-32.sh"

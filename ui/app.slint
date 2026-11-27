@@ -1,0 +1,559 @@
+// IP 配置切换器 —— 界面
+import { Button, LineEdit, ComboBox, CheckBox, ScrollView } from "std-widgets.slint";
+
+// ---------- 配色 ----------
+global Palette {
+    out property <color> bg: #F3F4F6;
+    out property <color> card: #FFFFFF;
+    out property <color> primary: #2563EB;
+    out property <color> primary-hover: #1D4ED8;
+    out property <color> primary-soft: #EFF6FF;
+    out property <color> text: #111827;
+    out property <color> text-sub: #6B7280;
+    out property <color> border: #E5E7EB;
+    out property <color> danger: #DC2626;
+    out property <color> success: #059669;
+}
+
+// ---------- 列表项数据结构 ----------
+export struct ProfileItem {
+    id: string,
+    name: string,
+    summary: string,
+    is-dhcp: bool,
+}
+
+component FieldLabel inherits Text {
+    font-size: 13px;
+    color: Palette.text-sub;
+    vertical-alignment: center;
+}
+
+component Divider inherits Rectangle {
+    height: 1px;
+    background: Palette.border;
+}
+
+// ---------- 方案列表行 ----------
+component ProfileRow inherits Rectangle {
+    in property <ProfileItem> item;
+    in property <bool> selected;
+    in property <int> idx;
+
+    callback pick(int);
+
+    height: 68px;
+    background: transparent;
+
+    body := Rectangle {
+        x: 8px;
+        width: parent.width - 16px;
+        height: 62px;
+        border-radius: 8px;
+        background: root.selected ? Palette.primary-soft : (ta.has-hover ? #F9FAFB : transparent);
+
+        Rectangle {
+            x: 0px;
+            y: 13px;
+            width: 3px;
+            height: 36px;
+            border-radius: 2px;
+            background: Palette.primary;
+            visible: root.selected;
+        }
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+
+            Rectangle {
+                width: 34px;
+                height: 34px;
+                border-radius: 17px;
+                background: root.item.is-dhcp ? #ECFDF5 : Palette.primary-soft;
+
+                Text {
+                    text: root.item.is-dhcp ? "A" : "S";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: root.item.is-dhcp ? Palette.success : Palette.primary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 3px;
+
+                Text {
+                    text: root.item.name;
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: Palette.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.item.summary;
+                    font-size: 12px;
+                    color: Palette.text-sub;
+                    overflow: elide;
+                }
+            }
+        }
+
+        ta := TouchArea {
+            clicked => { root.pick(root.idx); }
+        }
+    }
+}
+
+// ---------- 主窗口 ----------
+export component AppWindow inherits Window {
+    title: "IP 配置切换器";
+    preferred-width: 980px;
+    preferred-height: 660px;
+    min-width: 880px;
+    min-height: 580px;
+    background: Palette.bg;
+    default-font-family: "Microsoft YaHei";
+    default-font-size: 14px;
+
+    in-out property <[string]> adapters;
+    in-out property <string> current-adapter;
+    in-out property <string> current-summary: "读取中…";
+    in-out property <[ProfileItem]> profiles;
+    in-out property <int> selected-index: -1;
+    in-out property <string> status-text: "就绪";
+    in-out property <color> status-color: Palette.text-sub;
+    in-out property <bool> busy: false;
+
+    in-out property <string> edit-name;
+    in-out property <string> edit-ip;
+    in-out property <string> edit-mask: "255.255.255.0";
+    in-out property <string> edit-gateway;
+    in-out property <string> edit-dns1;
+    in-out property <string> edit-dns2;
+    in-out property <bool> edit-dhcp: false;
+
+    callback refresh-adapters();
+    callback adapter-picked(string);
+    callback profile-picked(int);
+    callback new-profile();
+    callback delete-profile();
+    callback save-profile();
+    callback apply-profile();
+    callback capture-current();
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // ===== 顶栏 =====
+        Rectangle {
+            height: 68px;
+            background: Palette.card;
+
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                spacing: 12px;
+
+                Text {
+                    text: "IP 配置切换器";
+                    font-size: 18px;
+                    font-weight: 600;
+                    color: Palette.text;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                Text {
+                    text: "网卡";
+                    font-size: 13px;
+                    color: Palette.text-sub;
+                    vertical-alignment: center;
+                }
+
+                ComboBox {
+                    width: 200px;
+                    height: 32px;
+                    model: root.adapters;
+                    current-index: 0;
+                    selected(value) => { root.adapter-picked(value); }
+                }
+
+                if root.adapters.length == 0 : Text {
+                    text: "（未检测到网卡）";
+                    font-size: 12px;
+                    color: Palette.danger;
+                    vertical-alignment: center;
+                }
+
+                Button {
+                    text: "刷新";
+                    width: 72px;
+                    height: 32px;
+                    clicked => { root.refresh-adapters(); }
+                }
+            }
+        }
+
+        Divider {}
+
+        // ===== 当前配置条 =====
+        Rectangle {
+            height: 46px;
+            background: Palette.primary-soft;
+
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                spacing: 8px;
+
+                Text {
+                    text: "当前配置";
+                    font-size: 13px;
+                    font-weight: 500;
+                    color: Palette.primary;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.current-summary;
+                    font-size: 13px;
+                    color: Palette.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // ===== 内容区 =====
+        HorizontalLayout {
+            padding: 20px;
+            spacing: 16px;
+
+            // --- 左侧方案列表 ---
+            Rectangle {
+                width: 310px;
+                border-radius: 10px;
+                background: Palette.card;
+
+                VerticalLayout {
+                    spacing: 0px;
+
+                    Rectangle {
+                        height: 54px;
+                        background: transparent;
+
+                        HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 16px;
+
+                            Text {
+                                text: "配置方案";
+                                font-size: 15px;
+                                font-weight: 600;
+                                color: Palette.text;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            Text {
+                                text: "共 " + round(root.profiles.length) + " 套";
+                                font-size: 12px;
+                                color: Palette.text-sub;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: transparent;
+
+                        if root.profiles.length == 0 : Rectangle {
+                            background: transparent;
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                Text {
+                                    text: "还没有配置方案";
+                                    font-size: 14px;
+                                    color: Palette.text-sub;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "点击下方「新建方案」开始";
+                                    font-size: 12px;
+                                    color: #9CA3AF;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        if root.profiles.length > 0 : Flickable {
+                            content-width: self.width;
+                            content-height: content.preferred-height;
+
+                            content := VerticalLayout {
+                                width: parent.width;
+                                for item[idx] in root.profiles : ProfileRow {
+                                    item: item;
+                                    idx: idx;
+                                    selected: root.selected-index == idx;
+                                    pick(i) => { root.profile-picked(i); }
+                                }
+                            }
+                        }
+                    }
+
+                    Divider {}
+
+                    Rectangle {
+                        height: 62px;
+                        background: transparent;
+
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 10px;
+
+                            Button {
+                                text: "+ 新建方案";
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                clicked => { root.new-profile(); }
+                            }
+                            Button {
+                                text: "删除";
+                                width: 72px;
+                                height: 34px;
+                                enabled: root.selected-index >= 0 && !root.busy;
+                                clicked => { root.delete-profile(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- 右侧编辑表单 ---
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: 10px;
+                background: Palette.card;
+
+                VerticalLayout {
+                    spacing: 0px;
+
+                    // 表单区（可滚动）
+                    ScrollView {
+                        vertical-stretch: 1;
+                        vertical-scrollbar-policy: as-needed;
+                        horizontal-scrollbar-policy: always-off;
+
+                    VerticalLayout {
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        padding-top: 20px;
+                        padding-bottom: 8px;
+                        spacing: 12px;
+
+                        Text {
+                            text: root.selected-index >= 0 ? "编辑方案" : "新建方案";
+                            font-size: 16px;
+                            font-weight: 600;
+                            color: Palette.text;
+                        }
+
+                        VerticalLayout {
+                            spacing: 5px;
+                            FieldLabel { text: "方案名称"; }
+                            LineEdit {
+                                text <=> root.edit-name;
+                                placeholder-text: "例如：办公室、机房内网、家庭宽带";
+                                enabled: !root.busy;
+                                height: 34px;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 42px;
+                            border-radius: 8px;
+                            background: root.edit-dhcp ? #ECFDF5 : #F9FAFB;
+                            border-width: 1px;
+                            border-color: root.edit-dhcp ? #A7F3D0 : Palette.border;
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+
+                                CheckBox {
+                                    text: "自动获取 IP 地址（DHCP）";
+                                    checked <=> root.edit-dhcp;
+                                    enabled: !root.busy;
+                                }
+                            }
+                        }
+
+                        if !root.edit-dhcp : VerticalLayout {
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    FieldLabel { text: "IP 地址"; }
+                                    LineEdit {
+                                        text <=> root.edit-ip;
+                                        placeholder-text: "192.168.1.100";
+                                        enabled: !root.busy;
+                                        height: 34px;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    FieldLabel { text: "子网掩码"; }
+                                    LineEdit {
+                                        text <=> root.edit-mask;
+                                        placeholder-text: "255.255.255.0";
+                                        enabled: !root.busy;
+                                        height: 34px;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: "默认网关"; }
+                                LineEdit {
+                                    text <=> root.edit-gateway;
+                                    placeholder-text: "192.168.1.1";
+                                    enabled: !root.busy;
+                                    height: 34px;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    FieldLabel { text: "首选 DNS"; }
+                                    LineEdit {
+                                        text <=> root.edit-dns1;
+                                        placeholder-text: "223.5.5.5";
+                                        enabled: !root.busy;
+                                        height: 34px;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    FieldLabel { text: "备用 DNS"; }
+                                    LineEdit {
+                                        text <=> root.edit-dns2;
+                                        placeholder-text: "114.114.114.114";
+                                        enabled: !root.busy;
+                                        height: 34px;
+                                    }
+                                }
+                            }
+                        }
+
+                    }
+                    }
+
+                    Divider {}
+
+                    // 固定底部操作区
+                    VerticalLayout {
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        padding-top: 12px;
+                        padding-bottom: 16px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Button {
+                                text: "从当前网卡读取";
+                                height: 34px;
+                                enabled: !root.busy && root.current-adapter != "";
+                                clicked => { root.capture-current(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                            Button {
+                                text: "保存";
+                                width: 100px;
+                                height: 40px;
+                                enabled: !root.busy;
+                                clicked => { root.save-profile(); }
+                            }
+
+                            Rectangle {
+                                width: 160px;
+                                height: 40px;
+                                border-radius: 8px;
+                                background: root.busy ? #93C5FD : (apply-ta.has-hover ? Palette.primary-hover : Palette.primary);
+
+                                Text {
+                                    text: root.busy ? "正在应用…" : "一键应用";
+                                    color: white;
+                                    font-size: 14px;
+                                    font-weight: 500;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                apply-ta := TouchArea {
+                                    clicked => {
+                                        if (!root.busy) { root.apply-profile(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Divider {}
+
+        // ===== 状态栏 =====
+        Rectangle {
+            height: 36px;
+            background: Palette.card;
+
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                spacing: 8px;
+
+                Rectangle {
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 4px;
+                    background: root.status-color;
+                }
+                Text {
+                    text: root.status-text;
+                    font-size: 12px;
+                    color: Palette.text-sub;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
