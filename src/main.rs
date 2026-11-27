@@ -218,11 +218,16 @@ fn refresh_current(window: &AppWindow) {
     }
     match net::read_current(&adapter) {
         Some(p) => {
-            let text = if p.ip.is_empty() {
-                "未获取到 IPv4 地址".to_string()
+            let mut s = String::new();
+
+            // 标明获取方式，这是判断「当前是什么模式」最直接的信息
+            s.push_str(if p.dhcp { "自动获取" } else { "静态" });
+
+            if p.ip.is_empty() {
+                s.push_str("　未获取到 IPv4 地址");
             } else {
                 let mask = store::mask_to_prefix(&p.mask);
-                let mut s = format!("{} / {}", p.ip, mask);
+                s.push_str(&format!("　{} / {}", p.ip, mask));
                 if !p.gateway.is_empty() {
                     s.push_str(&format!("　网关 {}", p.gateway));
                 }
@@ -231,10 +236,11 @@ fn refresh_current(window: &AppWindow) {
                     if !p.dns2.is_empty() {
                         s.push_str(&format!(", {}", p.dns2));
                     }
+                } else {
+                    s.push_str("　无 DNS");
                 }
-                s
-            };
-            window.set_current_summary(slint::SharedString::from(text));
+            }
+            window.set_current_summary(slint::SharedString::from(s));
         }
         None => window.set_current_summary(slint::SharedString::from("读取失败")),
     }
@@ -466,11 +472,40 @@ fn setup_events(window: &AppWindow) {
                     w.set_edit_gateway(slint::SharedString::from(p.gateway.as_str()));
                     w.set_edit_dns1(slint::SharedString::from(p.dns1.as_str()));
                     w.set_edit_dns2(slint::SharedString::from(p.dns2.as_str()));
-                    w.set_edit_dhcp(false);
-                    if w.get_edit_name().is_empty() {
-                        w.set_edit_name(slint::SharedString::from(format!("{} 配置", adapter).as_str()));
+                    // 如实反映网卡当前的 DHCP 状态，不要一律当成静态
+                    w.set_edit_dhcp(p.dhcp);
+
+                    if w.get_edit_name().is_empty()
+                        || w.get_edit_name() == "新方案"
+                        || w.get_edit_name() == "当前配置"
+                    {
+                        w.set_edit_name(slint::SharedString::from(
+                            format!("{} 配置", adapter).as_str(),
+                        ));
                     }
-                    update_status_ok(&w, "已读取当前网卡配置");
+
+                    // 告知用户具体读到了什么，方便判断是否完整
+                    let mut parts: Vec<String> = Vec::new();
+                    if p.dhcp {
+                        parts.push("自动获取(DHCP)".to_string());
+                    } else if p.ip.is_empty() {
+                        parts.push("未配置 IP".to_string());
+                    } else {
+                        parts.push(format!("{}/{}", p.ip, crate::store::mask_to_prefix(&p.mask)));
+                        if !p.gateway.is_empty() {
+                            parts.push(format!("网关 {}", p.gateway));
+                        }
+                    }
+                    if !p.dns1.is_empty() {
+                        let mut dns = p.dns1.clone();
+                        if !p.dns2.is_empty() {
+                            dns.push_str(&format!(", {}", p.dns2));
+                        }
+                        parts.push(format!("DNS {}", dns));
+                    } else {
+                        parts.push("无 DNS".to_string());
+                    }
+                    update_status_ok(&w, &format!("已读取：{}", parts.join("　")));
                 }
                 None => update_status(&w, "读取当前配置失败", true),
             }

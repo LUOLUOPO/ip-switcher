@@ -9,9 +9,32 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_INFORMATION, STARTUPINFOW,
 };
 
-/// &str -> 以 0 结尾的 UTF-16
-pub fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+/// 以 0 结尾的 ANSI 指针 -> String
+pub fn from_ansi_ptr(p: *const i8) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *p.add(len) != 0 {
+            len += 1;
+            if len > 512 {
+                break;
+            }
+        }
+        let slice = std::slice::from_raw_parts(p as *const u8, len);
+        String::from_utf8_lossy(slice).into_owned()
+    }
+}
+
+/// ANSI 定长字符数组 -> String
+pub fn from_ansi_buf(buf: &[i8]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// 以 0 结尾的 UTF-16 指针 -> String
