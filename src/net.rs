@@ -9,7 +9,7 @@
 //!     避免上一套配置（尤其是 DNS）残留在网卡上。
 
 use crate::store::{mask_to_prefix, prefix_to_mask, Profile};
-use crate::util::{from_ansi_buf, from_ansi_ptr, from_wide_ptr, run_hidden};
+use crate::util::{from_ansi_buf, from_ansi_ptr, from_wide_ptr, run_hidden, run_hidden_timeout};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GetAdaptersInfo, GAA_FLAG_INCLUDE_PREFIX, GAA_FLAG_SKIP_ANYCAST,
     GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_INFO, IP_ADDR_STRING,
@@ -173,33 +173,14 @@ fn adapter_guid(friendly_name: &str) -> Option<String> {
     None
 }
 
-/// 网卡友好名称 -> IPv4 接口索引（netsh 可直接用索引定位网卡）
+/// 构造 netsh 的 name 参数
 ///
-/// 用索引比用名称更可靠：中文网卡名、名称含空格、同名网卡等情况
-/// 下 netsh 用名称匹配容易失败或被系统按代码页错误解析。
-fn adapter_if_index(friendly_name: &str) -> Option<u32> {
-    let buf = fetch_adapters()?;
-    unsafe {
-        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
-        while !cur.is_null() {
-            let a = &*cur;
-            if from_wide_ptr(a.FriendlyName) == friendly_name {
-                // IfIndex 位于 Anonymous1 union 内
-                let idx = a.Anonymous1.Anonymous.IfIndex;
-                return if idx != 0 { Some(idx) } else { None };
-            }
-            cur = a.Next;
-        }
-    }
-    None
-}
-
-/// 构造 netsh 的 name 参数：优先用接口索引，拿不到再用名称。
+/// 注意：netsh interface ipv4 的 name 参数在多网卡环境下**不接受纯数字索引**，
+/// 系统会把它当成网卡名称去匹配，匹配不到就报「一个或多个参数有误」。
+/// 这是「单网卡有时能成功、双网卡必然失败」的根因之一。
+/// 因此这里统一用带引号的网卡名称，并把名称里的双引号剥掉。
 fn iface_arg(adapter: &str) -> String {
-    match adapter_if_index(adapter) {
-        Some(idx) => idx.to_string(),
-        None => format!("\"{}\"", adapter.replace('"', "")),
-    }
+    format!("\"{}\"", adapter.replace('"', ""))
 }
 
 
@@ -325,9 +306,38 @@ pub fn apply(profile: &Profile, adapter: &str) -> Result<String, String> {
         apply_static(profile, iface, &mut logs)?;
     }
 
-    // 等待网络栈生效后回读校验
-    std::thread::sleep(std::time::Duration::from_millis(900));
-    match verify(profile, iface) {
+    // 回读校验。DHCP 拿租约需要时间（通常 1-5 秒，网络繁忙时更久），
+    // 所以这里轮询重试，而不是睡固定时长后只查一次——否则刚切完就校验
+    // 必然读到"还没有 IP"，会误报成失败。
+    // 静态配置立即生效，查 3 次即可；DHCP 要等租约，给足 12 次（约 8 秒）。
+    let max_attempts = if profile.dhcp { 12 } else { 3 };
+    let mut verified = false;
+    let mut last_err: Option<String> = None;
+    for attempt in 0..max_attempts {
+        std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 { 300 } else { 700 }));
+        match verify(profile, iface) {
+            Ok(true) => {
+                verified = true;
+                break;
+            }
+            Ok(false) => continue,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        }
+    }
+
+    // DHCP 模式下即使暂时没拿到地址，命令成功也说明已切换过去，
+    // 只是租约还在协商中，不应判为失败。
+    if !verified && profile.dhcp {
+        if let Some(e) = last_err {
+            return Ok(format!("已切换到「{}」（租约协商中，稍后刷新查看）。{}", profile.name, e));
+        }
+        return Ok(format!("已切换到「{}」，正在获取地址，稍候会自动完成。", profile.name));
+    }
+
+    match Ok::<bool, String>(verified) {
         Ok(true) => Ok(format!("已切换到「{}」", profile.name)),
         Ok(false) => {
             let detail = logs
@@ -350,31 +360,36 @@ pub fn apply(profile: &Profile, adapter: &str) -> Result<String, String> {
 }
 
 /// 切换到 DHCP
+///
+/// 多网卡（以太网 + WiFi）场景下会踩到的两个坑：
+///   1. 网卡上残留静态 DNS 时，set address source=dhcp 会返回「参数有误」
+///   2. 另一块网卡正在 DHCP 租约期内时，ipconfig /renew 会等所有网卡应答，
+///      容易卡住甚至超时，看起来像"切换失败"
+/// 因此这里：先清 DNS -> 切地址 -> 失败则清网关重试 -> 只为目标网卡刷租约
 fn apply_dhcp(iface: &str, logs: &mut Vec<String>) -> Result<(), String> {
-    // 1) 先把地址切到 DHCP。
-    //    注意：若网卡当前是静态 IP 且带着静态 DNS，某些系统上
-    //    set address 会返回「一个或多个参数有误」，所以先清 DNS 再切。
     let arg = iface_arg(iface);
-    let (_, o_dns_clear) = run_hidden(&format!(
+
+    // 1) 清掉静态 DNS（否则 set address 极易报参数错误）
+    let (_, o) = run_hidden(&format!(
         "netsh interface ipv4 delete dnsservers name={} address=all",
         arg
     ));
-    logs.push(filter(&o_dns_clear));
+    logs.push(filter(&o));
 
+    // 2) 切地址到 DHCP
     let (c1, o1) = run_hidden(&format!(
         "netsh interface ipv4 set address name={} source=dhcp",
         arg
     ));
     logs.push(filter(&o1));
 
+    // 3) 失败则清网关后重试一次
     if c1 != 0 {
-        // 2) 常见失败原因：网卡上还有静态默认路由 / 旧网关残留。
-        //    先尝试显式清掉网关，再重试一次。
-        let (_, o_gw) = run_hidden(&format!(
+        let (_, og) = run_hidden(&format!(
             "netsh interface ipv4 delete address name={} gateway=all",
             arg
         ));
-        logs.push(filter(&o_gw));
+        logs.push(filter(&og));
 
         let (c2, o2) = run_hidden(&format!(
             "netsh interface ipv4 set address name={} source=dhcp",
@@ -384,25 +399,34 @@ fn apply_dhcp(iface: &str, logs: &mut Vec<String>) -> Result<(), String> {
 
         if c2 != 0 {
             return Err(format!(
-                "切换为自动获取失败：{}",
+                "切换为自动获取失败。\n原始信息：{}",
                 explain(&format!("{} {}", filter(&o1), filter(&o2)), c2)
             ));
         }
     }
 
-    // 3) DNS 也设为自动获取
+    // 4) DNS 也设为自动获取
     let (_, o2) = run_hidden(&format!(
         "netsh interface ipv4 set dnsservers name={} source=dhcp",
         arg
     ));
     logs.push(filter(&o2));
 
-    // 4) 刷新 DHCP 租约，让新配置尽快生效
-    let (_, o3) = run_hidden(&format!(
-        "ipconfig /renew \"{}\"",
-        iface
-    ));
-    logs.push(filter(&o3));
+    // 5) 刷新这块网卡的租约。
+    //    set address source=dhcp 之后 DHCP 客户端本就会自动发起 Discover，
+    //    ipconfig /renew 只是加速。而它在多网卡环境下可能阻塞很久
+    //    （要等所有网卡应答），所以这里**不在主流程里同步等待**：
+    //    只在命令快速返回时记录结果，超时直接忽略，不影响切换结论。
+    // 超时设为 8 秒：足够处理通常情况，又不会让用户干等
+    let (cr, or) = run_hidden_timeout(
+        &format!("ipconfig /renew \"{}\"", iface.replace('"', "")),
+        8_000,
+    );
+    if cr == crate::util::TIMEOUT_CODE {
+        logs.push("(租约刷新超时，系统会自动续租)".to_string());
+    } else if cr != 0 {
+        logs.push(format!("(租约刷新未完成) {}", filter(&or)));
+    }
 
     Ok(())
 }

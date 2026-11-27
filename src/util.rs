@@ -4,10 +4,14 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
+use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
     PROCESS_INFORMATION, STARTUPINFOW,
 };
+
+/// run_hidden 的专用返回码：表示命令超时未完成（区别于普通错误码）
+pub const TIMEOUT_CODE: i32 = -1001;
 
 /// 以 0 结尾的 ANSI 指针 -> String
 pub fn from_ansi_ptr(p: *const i8) -> String {
@@ -55,8 +59,13 @@ pub fn from_wide_ptr(p: *const u16) -> String {
     }
 }
 
-/// 执行外部命令（无窗口），返回 (退出码, 合并输出)
+/// 执行外部命令（无窗口），返回 (退出码, 合并输出)。默认超时 60 秒。
 pub fn run_hidden(cmdline: &str) -> (i32, String) {
+    run_hidden_timeout(cmdline, 60_000)
+}
+
+/// 执行外部命令（无窗口），可指定超时（毫秒）。
+pub fn run_hidden_timeout(cmdline: &str, timeout_ms: u32) -> (i32, String) {
     unsafe {
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
@@ -128,8 +137,24 @@ pub fn run_hidden(cmdline: &str) -> (i32, String) {
         }
         CloseHandle(read_pipe);
 
-        WaitForSingleObject(pi.hProcess, 60000);
+        // 等待子进程结束。超时时间按用途区分：
+        // 大多数 netsh 命令几百毫秒内完成，但 ipconfig /renew 在多网卡环境下
+        // 可能等待全部网卡应答，耗时很长。超时后不应把它当成"失败"——
+        // 取到的退出码会是 STILL_ACTIVE(259)，语义上是"还在跑"，不是错误。
+        let wait = WaitForSingleObject(pi.hProcess, timeout_ms);
         let mut code: u32 = 0;
+
+        if wait == WAIT_TIMEOUT {
+            // 超时：进程仍在运行，直接判定为"未完成"
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            GetExitCodeProcess(pi.hProcess, &mut code);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            let text = decode_oem(&out);
+            return (TIMEOUT_CODE, text);
+        }
+
         GetExitCodeProcess(pi.hProcess, &mut code);
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
